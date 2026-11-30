@@ -7,9 +7,13 @@ Recursively discover files and directories on web servers by parsing exposed `.D
 ## Features
 
 - **Recursive discovery** — follows nested `.DS_Store` files to map full directory trees
-- **Concurrent scanning** — parallel HTTP requests for fast enumeration
+- **Every disclosed name is kept** — a name that comes out of a `.DS_Store` is the disclosure, so it is always reported even when the server blocks the follow-up request (`403`/`401`/`405`, or routes that only answer `GET`). Entries are tagged `dir` / `file` / `blocked` / `absent` / `unknown` with the HTTP status.
+- **High-value targeting** — a child whose parent `.DS_Store` carries Finder window/view state (`bwsp`, `vSrn`, list-view columns…) was *opened as a folder*, so it almost certainly has its own `.DS_Store`. Such a child is flagged **HIGH-VALUE** even when its `.DS_Store` is blocked here — a cue to retry it via the direct origin / without the WAF.
+- **Browser User-Agent by default** — the stock `python-requests` UA is challenged or blocked by Cloudflare and most WAFs, which silently zeroes a scan; a real UA is sent by default (`-A` to override).
+- **Robust classification** — type is decided with a single ranged `GET` (not `HEAD`, which front controllers often disable or mishandle); directory detection covers `301/302/307/308` trailing-slash redirects. A `200` is only treated as a `.DS_Store` hit when it actually begins with the `Bud1` magic, so soft-404 / WAF pages are not mistaken for data.
+- **Concurrent scanning** — parallel HTTP requests, with optional `--delay` for light-touch pacing
 - **Download & mirror** — optionally download all discovered files preserving directory structure
-- **JSON output** — machine-readable results for integration with other tools
+- **JSON output** — machine-readable results (`directories`, `files`, `disclosed_but_unreached`, `high_value_targets`)
 - **Proxy support** — route through HTTP/SOCKS proxies (e.g., Burp Suite)
 - **Custom headers** — add cookies, auth tokens, or any HTTP headers
 - **Depth limiting** — control recursion depth
@@ -40,17 +44,19 @@ dsstore-tree -u https://example.com
 ### Options
 
 ```
--u, --url URL       Base URL to scan (required)
--d, --download      Download and mirror discovered files
--q, --quiet         Suppress informational output
--j, --json          Output results as JSON
--o, --output FILE   Write JSON results to file
--H, --header K:V    Custom header (repeatable)
---proxy URL         HTTP/SOCKS proxy (e.g., http://127.0.0.1:8080)
---threads N         Concurrent requests (default: 10)
---timeout SEC       HTTP timeout in seconds (default: 10)
---depth N           Max recursion depth (0 = unlimited)
---no-color          Disable colored output
+-u, --url URL         Base URL to scan (required)
+-d, --download        Download and mirror discovered files
+-q, --quiet           Suppress informational output
+-j, --json            Output results as JSON
+-o, --output FILE     Write JSON results to file
+-A, --user-agent UA   Override the default browser User-Agent
+-H, --header K:V       Custom header (repeatable)
+--proxy URL           HTTP/SOCKS proxy (e.g., http://127.0.0.1:8080)
+--threads N           Concurrent requests (default: 10)
+--timeout SEC         HTTP timeout in seconds (default: 10)
+--delay SEC           Delay between requests (light-touch pacing)
+--depth N             Max recursion depth (0 = unlimited)
+--no-color            Disable colored output
 ```
 
 ### Examples

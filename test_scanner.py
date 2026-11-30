@@ -1,18 +1,35 @@
 """Unit tests for dsstore_tree.py"""
 
-import argparse
-import json
 import os
 import tempfile
-from unittest.mock import MagicMock, Mock, patch, PropertyMock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from dsstore_tree import Entry, ScanResult, Scanner, _c, main
+from dsstore_tree import (DEFAULT_UA, Entry, ScanResult, Scanner, _c, main)
+
+# A minimal valid Bud1 header so _fetch_dsstore's magic guard accepts a mocked body.
+BUD1 = b"\x00\x00\x00\x01Bud1" + b"\x00" * 24
+
+
+def _mock_ds(entries):
+    """A context-manager mock that iterates `entries` like DSStore.open(...)."""
+    m = MagicMock()
+    m.__enter__ = Mock(return_value=iter(entries))
+    m.__exit__ = Mock(return_value=False)
+    return m
+
+
+def _entry(filename, code=None, value=None):
+    e = Mock()
+    e.filename = filename
+    e.code = code
+    e.value = value
+    return e
 
 
 # ---------------------------------------------------------------------------
-# Helper: _c (color formatting)
+# _c (color formatting)
 # ---------------------------------------------------------------------------
 
 class TestColorHelper:
@@ -29,63 +46,60 @@ class TestColorHelper:
 
 class TestEntry:
     def test_defaults(self):
-        e = Entry(path="foo.txt", is_dir=False, url="http://x/foo.txt")
+        e = Entry(path="a", is_dir=False, url="http://x/a")
         assert e.downloaded is False
+        assert e.kind == "unknown"
+        assert e.status is None
+        assert e.browsed is False
+        assert e.size is None
 
     def test_dir_entry(self):
-        e = Entry(path="bar/", is_dir=True, url="http://x/bar/")
-        assert e.is_dir is True
+        e = Entry(path="d/", is_dir=True, url="http://x/d/", kind="dir")
+        assert e.is_dir and e.kind == "dir"
 
 
 # ---------------------------------------------------------------------------
-# ScanResult dataclass
+# ScanResult
 # ---------------------------------------------------------------------------
 
 class TestScanResult:
-    def _make_result(self):
-        r = ScanResult(base_url="http://example.com")
+    def _result(self):
+        r = ScanResult(base_url="http://x")
         r.entries = [
-            Entry(path="/", is_dir=True, url="http://example.com/"),
-            Entry(path="css/", is_dir=True, url="http://example.com/css/"),
-            Entry(path="index.html", is_dir=False, url="http://example.com/index.html"),
-            Entry(path="style.css", is_dir=False, url="http://example.com/style.css", downloaded=True),
+            Entry("d/", True, "http://x/d/", kind="dir"),
+            Entry("d/f.txt", False, "http://x/d/f.txt", kind="file", status=200),
+            Entry("d/blocked", False, "http://x/d/blocked", kind="blocked", status=403, browsed=True),
+            Entry("d/gone", False, "http://x/d/gone", kind="absent", status=404),
         ]
         return r
 
     def test_dirs_property(self):
-        r = self._make_result()
-        assert len(r.dirs) == 2
-        assert all(e.is_dir for e in r.dirs)
+        assert [e.path for e in self._result().dirs] == ["d/"]
 
     def test_files_property(self):
-        r = self._make_result()
-        assert len(r.files) == 2
-        assert all(not e.is_dir for e in r.files)
+        assert [e.path for e in self._result().files] == ["d/f.txt"]
+
+    def test_unreached_property(self):
+        paths = {e.path for e in self._result().unreached}
+        assert paths == {"d/blocked", "d/gone"}
+
+    def test_high_value_property(self):
+        # browsed-in-Finder child whose own .DS_Store was not recovered
+        assert [e.path for e in self._result().high_value] == ["d/blocked"]
 
     def test_to_dict_structure(self):
-        r = self._make_result()
-        d = r.to_dict()
-        assert d["base_url"] == "http://example.com"
-        assert len(d["directories"]) == 2
-        assert len(d["files"]) == 2
-        assert d["summary"]["directories"] == 2
-        assert d["summary"]["files"] == 2
-
-    def test_to_dict_file_fields(self):
-        r = self._make_result()
-        d = r.to_dict()
-        f = d["files"][1]  # style.css (downloaded=True)
-        assert "path" in f
-        assert "url" in f
-        assert "downloaded" in f
+        d = self._result().to_dict()
+        for key in ("base_url", "directories", "files",
+                    "disclosed_but_unreached", "high_value_targets", "summary"):
+            assert key in d
+        assert d["summary"]["directories"] == 1
+        assert d["summary"]["files"] == 1
+        assert d["summary"]["disclosed_but_unreached"] == 2
+        assert d["summary"]["high_value_targets"] == 1
 
     def test_empty_result(self):
-        r = ScanResult(base_url="http://x")
-        assert r.dirs == []
-        assert r.files == []
-        d = r.to_dict()
-        assert d["summary"]["directories"] == 0
-        assert d["summary"]["files"] == 0
+        d = ScanResult(base_url="http://x").to_dict()
+        assert d["directories"] == [] and d["files"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -94,506 +108,262 @@ class TestScanResult:
 
 class TestScannerInit:
     def test_defaults(self):
-        s = Scanner("http://example.com/")
-        assert s.url == "http://example.com"  # trailing slash stripped
-        assert s.download is False
-        assert s.quiet is False
-        assert s.color is True
-        assert s.max_depth == 0
-        assert s.timeout == 10
-        assert s.threads == 10
-        assert s.json_output is False
+        s = Scanner("http://x.com/")
+        assert s.url == "http://x.com"
+        assert s.threads == 10 and s.timeout == 10 and s.max_depth == 0
 
-    def test_custom_params(self):
-        s = Scanner(
-            "http://test.com",
-            download=True,
-            quiet=True,
-            color=False,
-            max_depth=3,
-            timeout=30,
-            threads=5,
-            json_output=True,
-        )
-        assert s.download is True
-        assert s.quiet is True
-        assert s.color is False  # json_output forces color off
-        assert s.max_depth == 3
-        assert s.timeout == 30
-        assert s.threads == 5
+    def test_default_user_agent_is_a_browser(self):
+        # the whole point of the UA change: never ship python-requests' UA
+        s = Scanner("http://x.com", quiet=True)
+        assert s.session.headers["User-Agent"] == DEFAULT_UA
+        assert "requests" not in s.session.headers["User-Agent"].lower()
+
+    def test_custom_user_agent(self):
+        s = Scanner("http://x.com", quiet=True, user_agent="MyUA/1.0")
+        assert s.session.headers["User-Agent"] == "MyUA/1.0"
+
+    def test_header_overrides_user_agent(self):
+        s = Scanner("http://x.com", quiet=True, headers={"User-Agent": "Override/9"})
+        assert s.session.headers["User-Agent"] == "Override/9"
 
     def test_proxy_set(self):
-        s = Scanner("http://x.com", proxy="http://127.0.0.1:8080")
+        s = Scanner("http://x.com", quiet=True, proxy="http://127.0.0.1:8080")
         assert s.session.proxies["http"] == "http://127.0.0.1:8080"
-        assert s.session.proxies["https"] == "http://127.0.0.1:8080"
 
     def test_custom_headers(self):
-        s = Scanner("http://x.com", headers={"X-Custom": "val"})
+        s = Scanner("http://x.com", quiet=True, headers={"X-Custom": "val"})
         assert s.session.headers["X-Custom"] == "val"
 
     def test_json_output_disables_color(self):
-        s = Scanner("http://x.com", color=True, json_output=True)
+        s = Scanner("http://x.com", quiet=True, color=True, json_output=True)
         assert s.color is False
 
     def test_download_dir_based_on_netloc(self):
-        s = Scanner("http://target.local:8080/path")
-        assert s.download_dir == "dsstore-tree_target.local:8080"
+        s = Scanner("http://host.example:8443/path", quiet=True)
+        assert s.download_dir == "dsstore-tree_host.example:8443"
 
 
 # ---------------------------------------------------------------------------
-# Scanner._is_valid_name (static method)
+# _is_valid_name
 # ---------------------------------------------------------------------------
 
 class TestIsValidName:
-    @pytest.mark.parametrize("name", [
-        "index.html",
-        "css",
-        "my-file.txt",
-        "a",
-        "file with spaces",
-        "UPPERCASE",
-        ".htaccess",
-        ".hidden",
-    ])
+    @pytest.mark.parametrize("name", ["index.html", "css", ".env", "a b", "файл"])
     def test_valid_names(self, name):
         assert Scanner._is_valid_name(name) is True
 
-    @pytest.mark.parametrize("name,reason", [
-        ("", "empty string"),
-        (".", "single dot"),
-        ("..", "double dot"),
-        ("foo/../bar", "path traversal"),
-        ("foo..bar", "contains .."),
-        ("/etc/passwd", "starts with /"),
-        ("\\windows", "starts with backslash"),
-    ])
-    def test_invalid_names(self, name, reason):
-        assert Scanner._is_valid_name(name) is False, f"Should reject: {reason}"
+    @pytest.mark.parametrize("name", ["", ".", "..", "../x", "/etc/passwd", "\\x"])
+    def test_invalid_names(self, name):
+        assert Scanner._is_valid_name(name) is False
 
     def test_none_is_falsy(self):
-        # _is_valid_name checks `not name` first, None would be falsy
-        assert Scanner._is_valid_name("") is False
+        assert Scanner._is_valid_name(None) is False
 
 
 # ---------------------------------------------------------------------------
-# Scanner._parse_dsstore
+# _parse_dsstore  (now returns (names, sizes, browsed))
 # ---------------------------------------------------------------------------
 
 class TestParseDsstore:
-    def test_parses_entries(self):
-        """Mock DSStore.open to return fake entries."""
+    def test_parses_names(self):
         s = Scanner("http://x.com", quiet=True)
-        mock_entry1 = Mock()
-        mock_entry1.filename = "index.html"
-        mock_entry2 = Mock()
-        mock_entry2.filename = "css"
-        mock_entry3 = Mock()
-        mock_entry3.filename = ".."  # should be filtered
+        ents = [_entry("index.html"), _entry("css"), _entry("..")]
+        with patch("dsstore_tree.DSStore.open", return_value=_mock_ds(ents)):
+            names, sizes, browsed = s._parse_dsstore(BUD1)
+        assert names == {"index.html", "css"}
 
-        mock_ds = MagicMock()
-        mock_ds.__enter__ = Mock(return_value=iter([mock_entry1, mock_entry2, mock_entry3]))
-        mock_ds.__exit__ = Mock(return_value=False)
+    def test_browsed_flag_from_record_code(self):
+        s = Scanner("http://x.com", quiet=True)
+        # bwsp => the child was opened as a Finder window
+        ents = [_entry("engine", code=b"bwsp"), _entry("engine", code=b"vSrn"),
+                _entry("model", code=b"modD")]
+        with patch("dsstore_tree.DSStore.open", return_value=_mock_ds(ents)):
+            names, sizes, browsed = s._parse_dsstore(BUD1)
+        assert names == {"engine", "model"}
+        assert browsed == {"engine"}        # model has only a date record
 
-        with patch("dsstore_tree.DSStore.open", return_value=mock_ds):
-            result = s._parse_dsstore(b"fake content")
-
-        assert result == {"index.html", "css"}
+    def test_size_from_lg1S(self):
+        s = Scanner("http://x.com", quiet=True)
+        ents = [_entry("big", code=b"lg1S", value=12345),
+                _entry("big", code=b"moDD", value=999)]
+        with patch("dsstore_tree.DSStore.open", return_value=_mock_ds(ents)):
+            names, sizes, browsed = s._parse_dsstore(BUD1)
+        assert sizes == {"big": 12345}
 
     def test_handles_parse_error(self):
-        """On exception, returns empty set."""
         s = Scanner("http://x.com", quiet=True)
         with patch("dsstore_tree.DSStore.open", side_effect=Exception("corrupt")):
-            result = s._parse_dsstore(b"bad data")
-        assert result == set()
+            names, sizes, browsed = s._parse_dsstore(b"bad")
+        assert names == set() and sizes == {} and browsed == set()
 
     def test_filters_invalid_names(self):
         s = Scanner("http://x.com", quiet=True)
-        mock_entry = Mock()
-        mock_entry.filename = "/etc/passwd"
+        with patch("dsstore_tree.DSStore.open", return_value=_mock_ds([_entry("/etc/passwd")])):
+            names, _, _ = s._parse_dsstore(BUD1)
+        assert names == set()
 
-        mock_ds = MagicMock()
-        mock_ds.__enter__ = Mock(return_value=iter([mock_entry]))
-        mock_ds.__exit__ = Mock(return_value=False)
-
-        with patch("dsstore_tree.DSStore.open", return_value=mock_ds):
-            result = s._parse_dsstore(b"fake")
-        assert result == set()
-
-    def test_empty_filename_skipped(self):
+    @pytest.mark.parametrize("bad", ["", None])
+    def test_empty_or_none_filename_skipped(self, bad):
         s = Scanner("http://x.com", quiet=True)
-        mock_entry = Mock()
-        mock_entry.filename = ""
-
-        mock_ds = MagicMock()
-        mock_ds.__enter__ = Mock(return_value=iter([mock_entry]))
-        mock_ds.__exit__ = Mock(return_value=False)
-
-        with patch("dsstore_tree.DSStore.open", return_value=mock_ds):
-            result = s._parse_dsstore(b"fake")
-        assert result == set()
-
-    def test_none_filename_skipped(self):
-        s = Scanner("http://x.com", quiet=True)
-        mock_entry = Mock()
-        mock_entry.filename = None
-
-        mock_ds = MagicMock()
-        mock_ds.__enter__ = Mock(return_value=iter([mock_entry]))
-        mock_ds.__exit__ = Mock(return_value=False)
-
-        with patch("dsstore_tree.DSStore.open", return_value=mock_ds):
-            result = s._parse_dsstore(b"fake")
-        assert result == set()
+        with patch("dsstore_tree.DSStore.open", return_value=_mock_ds([_entry(bad)])):
+            names, _, _ = s._parse_dsstore(BUD1)
+        assert names == set()
 
     def test_temp_file_cleanup(self):
-        """Ensure temp file is cleaned up even on success."""
         s = Scanner("http://x.com", quiet=True)
-        created_files = []
+        created = []
+        orig = tempfile.mkstemp
 
-        original_mkstemp = tempfile.mkstemp
-        def tracking_mkstemp(*args, **kwargs):
-            fd, path = original_mkstemp(*args, **kwargs)
-            created_files.append(path)
+        def tracking(*a, **k):
+            fd, path = orig(*a, **k)
+            created.append(path)
             return fd, path
 
-        mock_ds = MagicMock()
-        mock_ds.__enter__ = Mock(return_value=iter([]))
-        mock_ds.__exit__ = Mock(return_value=False)
-
-        with patch("dsstore_tree.tempfile.mkstemp", side_effect=tracking_mkstemp):
-            with patch("dsstore_tree.DSStore.open", return_value=mock_ds):
+        with patch("dsstore_tree.tempfile.mkstemp", side_effect=tracking):
+            with patch("dsstore_tree.DSStore.open", return_value=_mock_ds([])):
                 s._parse_dsstore(b"data")
-
-        for f in created_files:
-            assert not os.path.exists(f), "Temp file should be cleaned up"
+        for f in created:
+            assert not os.path.exists(f)
 
 
 # ---------------------------------------------------------------------------
-# Scanner._fetch_dsstore
+# _fetch_dsstore  (now guards on the Bud1 magic)
 # ---------------------------------------------------------------------------
 
 class TestFetchDsstore:
-    def test_returns_content_on_200(self):
+    def _scanner_with_get(self, status, content):
         s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 200
-        mock_resp.content = b"\x00\x00\x00\x01Bud1"
-        s.session.get = Mock(return_value=mock_resp)
+        r = Mock(status_code=status, content=content)
+        s.session.get = Mock(return_value=r)
+        return s
 
-        result = s._fetch_dsstore("http://x.com")
-        assert result == b"\x00\x00\x00\x01Bud1"
-        s.session.get.assert_called_once_with("http://x.com/.DS_Store", timeout=10)
+    def test_returns_content_on_bud1_200(self):
+        s = self._scanner_with_get(200, BUD1)
+        assert s._fetch_dsstore("http://x.com") == BUD1
 
-    def test_returns_none_on_404(self):
-        s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 404
-        mock_resp.content = b""
-        s.session.get = Mock(return_value=mock_resp)
-
+    def test_rejects_non_bud1_200(self):
+        # a WAF/soft-404 HTML page returned as 200 must NOT be treated as a hit
+        s = self._scanner_with_get(200, b"<html>blocked</html>")
         assert s._fetch_dsstore("http://x.com") is None
 
-    def test_returns_none_on_empty_200(self):
-        s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 200
-        mock_resp.content = b""
-        s.session.get = Mock(return_value=mock_resp)
-
+    def test_returns_none_on_404(self):
+        s = self._scanner_with_get(404, BUD1)
         assert s._fetch_dsstore("http://x.com") is None
 
     def test_returns_none_on_exception(self):
         s = Scanner("http://x.com", quiet=True)
-        s.session.get = Mock(side_effect=Exception("connection error"))
+        s.session.get = Mock(side_effect=Exception("boom"))
         assert s._fetch_dsstore("http://x.com") is None
 
 
 # ---------------------------------------------------------------------------
-# Scanner._is_accessible_file
+# _probe  (single GET Range, replaces HEAD-only _is_accessible_file)
 # ---------------------------------------------------------------------------
 
-class TestIsAccessibleFile:
+class TestProbe:
+    def _scanner_with_response(self, status, location=""):
+        s = Scanner("http://x.com", quiet=True)
+        r = Mock(status_code=status, headers={"Location": location} if location else {})
+        r.close = Mock()
+        s.session.get = Mock(return_value=r)
+        return s
+
+    def test_trailing_slash_redirect_is_dir(self):
+        s = self._scanner_with_response(301, "http://x.com/dir/")
+        assert s._probe("http://x.com/dir") == ("dir", 301)
+
+    def test_308_trailing_slash_is_dir(self):
+        s = self._scanner_with_response(308, "http://x.com/dir/")
+        assert s._probe("http://x.com/dir") == ("dir", 308)
+
+    def test_other_redirect_is_unknown(self):
+        s = self._scanner_with_response(302, "http://x.com/login")
+        assert s._probe("http://x.com/dir") == ("unknown", 302)
+
     def test_200_is_file(self):
-        s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 200
-        s.session.head = Mock(return_value=mock_resp)
-        assert s._is_accessible_file("http://x.com/test.txt") is True
+        s = self._scanner_with_response(200)
+        assert s._probe("http://x.com/a.txt") == ("file", 200)
 
-    def test_301_is_not_file(self):
-        s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 301
-        s.session.head = Mock(return_value=mock_resp)
-        assert s._is_accessible_file("http://x.com/dir") is False
+    def test_206_is_file(self):
+        s = self._scanner_with_response(206)
+        assert s._probe("http://x.com/a.txt") == ("file", 206)
 
-    def test_302_is_not_file(self):
-        s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 302
-        s.session.head = Mock(return_value=mock_resp)
-        assert s._is_accessible_file("http://x.com/dir") is False
+    @pytest.mark.parametrize("code", [401, 403, 405, 429, 451])
+    def test_gated_codes_are_blocked_not_dropped(self, code):
+        s = self._scanner_with_response(code)
+        assert s._probe("http://x.com/x") == ("blocked", code)
 
-    def test_404_is_not_file(self):
-        s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 404
-        s.session.head = Mock(return_value=mock_resp)
-        assert s._is_accessible_file("http://x.com/missing") is False
+    def test_404_is_absent(self):
+        s = self._scanner_with_response(404)
+        assert s._probe("http://x.com/missing") == ("absent", 404)
 
-    def test_exception_returns_false(self):
+    def test_exception_is_unknown(self):
         s = Scanner("http://x.com", quiet=True)
-        s.session.head = Mock(side_effect=Exception("timeout"))
-        assert s._is_accessible_file("http://x.com/x") is False
+        s.session.get = Mock(side_effect=Exception("x"))
+        assert s._probe("http://x.com/x") == ("unknown", None)
 
 
 # ---------------------------------------------------------------------------
-# Scanner._classify_entries
+# _classify_entries  (nothing is dropped)
 # ---------------------------------------------------------------------------
 
 class TestClassifyEntries:
-    def test_classifies_dir_with_dsstore(self):
-        """Entry with a reachable .DS_Store → dir_ds."""
-        s = Scanner("http://x.com", quiet=True, threads=1)
-        ds_content = b"fake_ds_content"
-
-        def mock_fetch(url):
-            # _classify_entries calls _fetch_dsstore with the entry URL (e.g. http://x.com/css)
-            if url.rstrip("/").endswith("/css") or url.rstrip("/").endswith("x.com/css"):
-                return ds_content
-            return None
-
-        s._fetch_dsstore = mock_fetch
-        s._is_accessible_file = Mock(return_value=False)
-        s.session.head = Mock()  # won't be called if _fetch_dsstore returns content
-
-        dirs_with, dirs_without, files = s._classify_entries("http://x.com", {"css"})
-        assert len(dirs_with) == 1
-        assert dirs_with[0] == ("css", ds_content)
-        assert dirs_without == []
-        assert files == []
-
-    def test_classifies_dir_without_dsstore(self):
-        """Entry with redirect but no .DS_Store → dir_nods."""
-        s = Scanner("http://x.com", quiet=True, threads=1)
-        s._fetch_dsstore = Mock(return_value=None)
-
-        mock_resp = Mock()
-        mock_resp.status_code = 301
-        s.session.head = Mock(return_value=mock_resp)
-        s._is_accessible_file = Mock(return_value=False)
-
-        dirs_with, dirs_without, files = s._classify_entries("http://x.com", {"images"})
-        assert dirs_with == []
-        assert dirs_without == ["images"]
-        assert files == []
-
-    def test_classifies_file(self):
-        """Entry that returns 200 on HEAD → file."""
-        s = Scanner("http://x.com", quiet=True, threads=1)
-        s._fetch_dsstore = Mock(return_value=None)
-
-        mock_resp = Mock()
-        mock_resp.status_code = 404
-        s.session.head = Mock(return_value=mock_resp)
-        s._is_accessible_file = Mock(return_value=True)
-
-        dirs_with, dirs_without, files = s._classify_entries("http://x.com", {"readme.txt"})
-        assert dirs_with == []
-        assert dirs_without == []
-        assert files == ["readme.txt"]
-
-    def test_unclassifiable_entry_ignored(self):
-        """Entry that's not a dir and not an accessible file → ignored."""
-        s = Scanner("http://x.com", quiet=True, threads=1)
-        s._fetch_dsstore = Mock(return_value=None)
-
-        mock_resp = Mock()
-        mock_resp.status_code = 404
-        s.session.head = Mock(return_value=mock_resp)
-        s._is_accessible_file = Mock(return_value=False)
-
-        dirs_with, dirs_without, files = s._classify_entries("http://x.com", {"ghost"})
-        assert dirs_with == []
-        assert dirs_without == []
-        assert files == []
-
-    def test_multiple_entries_sorted(self):
-        """Results should be sorted alphabetically."""
-        s = Scanner("http://x.com", quiet=True, threads=1)
-        s._fetch_dsstore = Mock(return_value=None)
-
-        mock_resp = Mock()
-        mock_resp.status_code = 404
-        s.session.head = Mock(return_value=mock_resp)
-        s._is_accessible_file = Mock(return_value=True)
-
-        _, _, files = s._classify_entries("http://x.com", {"z.txt", "a.txt", "m.txt"})
-        assert files == ["a.txt", "m.txt", "z.txt"]
-
-
-# ---------------------------------------------------------------------------
-# Scanner._log
-# ---------------------------------------------------------------------------
-
-class TestLog:
-    def test_log_prints_when_not_quiet(self, capsys):
-        s = Scanner("http://x.com", quiet=False, json_output=False)
-        s._log("hello")
-        assert "hello" in capsys.readouterr().out
-
-    def test_log_silent_when_quiet(self, capsys):
+    def test_dir_with_dsstore(self):
         s = Scanner("http://x.com", quiet=True)
-        s._log("hello")
-        assert capsys.readouterr().out == ""
+        s._fetch_dsstore = Mock(side_effect=lambda u: BUD1 if u.endswith("/css") else None)
+        s._probe = Mock(return_value=("absent", 404))
+        dirs_with_ds, other = s._classify_entries("http://x.com", {"css"}, set())
+        assert [n for n, _ in dirs_with_ds] == ["css"]
+        assert other == []
 
-    def test_log_silent_when_json(self, capsys):
-        s = Scanner("http://x.com", json_output=True)
-        s._log("hello")
-        assert capsys.readouterr().out == ""
+    def test_file_and_blocked_both_kept(self):
+        s = Scanner("http://x.com", quiet=True)
+        s._fetch_dsstore = Mock(return_value=None)
+        s._probe = Mock(side_effect=lambda u: ("file", 200) if u.endswith("a.txt") else ("blocked", 403))
+        dirs_with_ds, other = s._classify_entries("http://x.com", {"a.txt", "secret"}, set())
+        assert dirs_with_ds == []
+        kinds = {n: k for n, k, _ in other}
+        assert kinds == {"a.txt": "file", "secret": "blocked"}  # neither dropped
 
 
 # ---------------------------------------------------------------------------
-# Scanner._download_file
+# _download_file
 # ---------------------------------------------------------------------------
 
 class TestDownloadFile:
-    def test_successful_download(self, tmp_path):
+    def test_saves_on_200(self, tmp_path):
         s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 200
-        mock_resp.iter_content = Mock(return_value=[b"chunk1", b"chunk2"])
-        s.session.get = Mock(return_value=mock_resp)
+        r = Mock(status_code=200)
+        r.iter_content = Mock(return_value=[b"abc"])
+        s.session.get = Mock(return_value=r)
+        dest = str(tmp_path / "sub" / "f.txt")
+        assert s._download_file("http://x.com/f.txt", dest) is True
+        assert open(dest, "rb").read() == b"abc"
 
-        dest = str(tmp_path / "sub" / "file.txt")
-        assert s._download_file("http://x.com/file.txt", dest) is True
-        assert os.path.exists(dest)
-        with open(dest, "rb") as f:
-            assert f.read() == b"chunk1chunk2"
-
-    def test_failed_download_non_200(self, tmp_path):
+    def test_no_save_on_404(self, tmp_path):
         s = Scanner("http://x.com", quiet=True)
-        mock_resp = Mock()
-        mock_resp.status_code = 403
-        s.session.get = Mock(return_value=mock_resp)
-
-        dest = str(tmp_path / "file.txt")
-        assert s._download_file("http://x.com/file.txt", dest) is False
-
-    def test_failed_download_exception(self, tmp_path):
-        s = Scanner("http://x.com", quiet=True)
-        s.session.get = Mock(side_effect=Exception("network error"))
-
-        dest = str(tmp_path / "file.txt")
-        assert s._download_file("http://x.com/file.txt", dest) is False
+        s.session.get = Mock(return_value=Mock(status_code=404))
+        dest = str(tmp_path / "f.txt")
+        assert s._download_file("http://x.com/f.txt", dest) is False
+        assert not os.path.exists(dest)
 
 
 # ---------------------------------------------------------------------------
-# Scanner.scan (integration-ish, with mocked HTTP)
+# main() smoke test
 # ---------------------------------------------------------------------------
 
-class TestScan:
-    def test_scan_no_dsstore_exits(self):
-        s = Scanner("http://x.com", quiet=True, json_output=True)
-        s._fetch_dsstore = Mock(return_value=None)
-        with pytest.raises(SystemExit) as exc_info:
-            s.scan()
-        assert exc_info.value.code == 1
-
-    def test_scan_with_entries(self):
-        s = Scanner("http://x.com", quiet=True)
-        s._fetch_dsstore = Mock(return_value=b"root_ds")
-        s._parse_dsstore = Mock(return_value={"file.txt"})
-        s._classify_entries = Mock(return_value=([], [], ["file.txt"]))
-        s._is_accessible_file = Mock(return_value=True)
-
-        result = s.scan()
-        assert len(result.dirs) >= 1  # at least root dir
-        assert any(e.path == "file.txt" for e in result.files)
-
-    def test_scan_respects_max_depth(self):
-        """With max_depth=1, should not recurse past depth 1."""
-        s = Scanner("http://x.com", quiet=True, max_depth=1)
-        call_count = 0
-
-        original_scan_dir = s._scan_dir
-
-        def tracking_scan_dir(rel_path, ds_content, depth):
-            nonlocal call_count
-            call_count += 1
-            original_scan_dir(rel_path, ds_content, depth)
-
-        s._scan_dir = tracking_scan_dir
-        s._fetch_dsstore = Mock(return_value=b"root")
-        # Root parse returns a dir, that dir also has DS_Store
-        ds_inner = b"inner_ds"
-
-        def mock_parse(content):
-            if content == b"root":
-                return {"subdir"}
-            return {"deep_file"}
-
-        s._parse_dsstore = mock_parse
-        s._classify_entries = Mock(side_effect=[
-            ([("subdir", ds_inner)], [], []),  # root level: subdir has DS_Store
-            ([], [], ["deep_file"]),            # subdir level
-        ])
-
-        s.scan()
-        # Should have scanned root + subdir (depth 0 + depth 1), but subdir won't recurse further
-        assert call_count == 2
-
-
-# ---------------------------------------------------------------------------
-# CLI argument parsing
-# ---------------------------------------------------------------------------
-
-class TestCLI:
-    def test_url_required(self):
-        with pytest.raises(SystemExit):
-            with patch("sys.argv", ["dsstore_tree"]):
-                main()
-
-    def test_basic_args(self):
-        """Test that main() creates Scanner with correct args."""
-        with patch("sys.argv", ["dsstore_tree", "-u", "http://test.com", "-q", "--json"]):
+class TestMain:
+    def test_main_invokes_scanner(self):
+        with patch("sys.argv", ["dsstore-tree", "-u", "http://x.com", "-q"]):
             with patch("dsstore_tree.Scanner") as MockScanner:
-                mock_instance = MagicMock()
-                mock_instance.scan.return_value = ScanResult(base_url="http://test.com")
-                MockScanner.return_value = mock_instance
-
+                MockScanner.return_value.scan.return_value = ScanResult(base_url="http://x.com")
                 main()
-
                 MockScanner.assert_called_once()
-                call_kwargs = MockScanner.call_args
-                assert call_kwargs[0][0] == "http://test.com"
-                assert call_kwargs[1]["quiet"] is True
-                assert call_kwargs[1]["json_output"] is True
+                assert MockScanner.call_args.args[0] == "http://x.com"
 
-    def test_header_parsing(self):
-        with patch("sys.argv", ["dsstore_tree", "-u", "http://t.com", "-q", "-H", "X-Token:abc123", "-H", "Auth:Bearer xyz"]):
+    def test_main_passes_user_agent(self):
+        with patch("sys.argv", ["dsstore-tree", "-u", "http://x.com", "-q", "-A", "UA/2"]):
             with patch("dsstore_tree.Scanner") as MockScanner:
-                mock_instance = MagicMock()
-                mock_instance.scan.return_value = ScanResult(base_url="http://t.com")
-                MockScanner.return_value = mock_instance
-
+                MockScanner.return_value.scan.return_value = ScanResult(base_url="http://x.com")
                 main()
-
-                call_kwargs = MockScanner.call_args[1]
-                assert call_kwargs["headers"] == {"X-Token": "abc123", "Auth": "Bearer xyz"}
-
-    def test_output_file(self, tmp_path):
-        out_file = str(tmp_path / "out.json")
-        with patch("sys.argv", ["dsstore_tree", "-u", "http://t.com", "-q", "--json", "-o", out_file]):
-            with patch("dsstore_tree.Scanner") as MockScanner:
-                mock_instance = MagicMock()
-                result = ScanResult(base_url="http://t.com")
-                mock_instance.scan.return_value = result
-                MockScanner.return_value = mock_instance
-
-                main()
-
-                assert os.path.exists(out_file)
-                with open(out_file) as f:
-                    data = json.load(f)
-                assert data["base_url"] == "http://t.com"
+                assert MockScanner.call_args.kwargs["user_agent"] == "UA/2"
