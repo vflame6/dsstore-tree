@@ -38,7 +38,7 @@ jobs:
       - run: python -m pytest -q
 
   wheel:
-    # the installed copy must carry every module, not just dsstore_tree.py
+    # the installed copy must start on its own, away from the checkout
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -49,4 +49,4 @@ jobs:
           python -m pip install build
           python -m build --wheel
           python -m pip install dist/*.whl
-          cd /tmp && dsstore-tree --version && python -c "import dsstore_tree, dsstore_offensive, dsstore_bud1"
+          cd /tmp && dsstore-tree --version && dsstore-tree -f "$GITHUB_WORKSPACE/tests/fixtures/fx_cmmt.DS_Store"

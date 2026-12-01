@@ -24,7 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 alias = ["mac_alias>=2.2"]      # exact decoding of background-image Alias/Bookmark records
-dev = ["pytest", "ds-store", "mac_alias"]
+dev = ["pytest>=7", "ds-store", "mac_alias"]
 
 [project.urls]
 Homepage = "https://github.com/vflame6/dsstore-tree"
@@ -33,18 +33,13 @@ Issues = "https://github.com/vflame6/dsstore-tree/issues"
 [project.scripts]
 dsstore-tree = "dsstore_tree:main"
 
-# The tool is three top-level modules. Without this list hatchling packages only
-# dsstore_tree.py, and an installed copy silently loses the record decoder.
+# The tool is one module; the wheel carries that file and nothing else.
 [tool.hatch.build.targets.wheel]
-only-include = ["dsstore_tree.py", "dsstore_offensive.py", "dsstore_bud1.py"]
+only-include = ["dsstore_tree.py"]
 
 [tool.hatch.build.targets.sdist]
-only-include = [
-    "dsstore_tree.py", "dsstore_offensive.py", "dsstore_bud1.py", "dsfixture.py",
-    "test_bud1.py", "test_extract.py", "test_scanner.py", "test_e2e.py",
-    "fixtures", "README.md", "LICENSE", "requirements.txt",
-]
+only-include = ["dsstore_tree.py", "tests", "README.md", "LICENSE", "requirements.txt"]
 
 [tool.pytest.ini_options]
-testpaths = ["."]
-python_files = ["test_*.py"]
+testpaths = ["tests"]
+pythonpath = ["."]          # run from a checkout without installing

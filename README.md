@@ -9,6 +9,13 @@ pipx install git+https://github.com/vflame6/dsstore-tree.git
 dsstore-tree -u https://target.example
 ```
 
+The tool is one file. Where nothing can be installed, copy `dsstore_tree.py` and run it: reading a file with `-f` needs only the standard library, scanning needs `requests`.
+
+```
+python3 dsstore_tree.py -f ./found.DS_Store
+python3 dsstore_tree.py -u https://target.example
+```
+
 ## What it gets out of a `.DS_Store`
 
 | Finding | Where it comes from | How often (survey below) |
@@ -117,7 +124,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-Tests need no network beyond `127.0.0.1`. `dsfixture.py` builds `.DS_Store` files byte by byte for them, including shapes Finder does not produce on demand (two-level trees, cycles).
+Tests need no network beyond `127.0.0.1`. `tests/test_dsstore_tree.py` starts with a builder that writes `.DS_Store` files byte by byte, including shapes Finder does not produce on demand (two-level trees, cycles); `tests/fixtures/` holds three binary samples with a comment, a bookmark and an alias.
 
 ## About .DS_Store
 
