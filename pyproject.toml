@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dsstore-tree"
-version = "1.1.0"
+version = "1.2.0"
 description = "dsstore-tree is a tool to recursively discover files and directories on web servers by parsing exposed .DS_Store files (macOS metadata files)."
 authors = [{name = "vflame6", email = "vflame6x@gmail.com"}]
 readme = "README.md"

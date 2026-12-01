@@ -161,7 +161,7 @@ class TestIsValidName:
 
 
 # ---------------------------------------------------------------------------
-# _parse_dsstore  (now returns (names, sizes, browsed))
+# _parse_dsstore  (now returns (names, sizes, browsed, disclosure))
 # ---------------------------------------------------------------------------
 
 class TestParseDsstore:
@@ -169,7 +169,7 @@ class TestParseDsstore:
         s = Scanner("http://x.com", quiet=True)
         ents = [_entry("index.html"), _entry("css"), _entry("..")]
         with patch("dsstore_tree.DSStore.open", return_value=_mock_ds(ents)):
-            names, sizes, browsed = s._parse_dsstore(BUD1)
+            names, sizes, browsed, _ = s._parse_dsstore(BUD1)
         assert names == {"index.html", "css"}
 
     def test_browsed_flag_from_record_code(self):
@@ -178,7 +178,7 @@ class TestParseDsstore:
         ents = [_entry("engine", code=b"bwsp"), _entry("engine", code=b"vSrn"),
                 _entry("model", code=b"modD")]
         with patch("dsstore_tree.DSStore.open", return_value=_mock_ds(ents)):
-            names, sizes, browsed = s._parse_dsstore(BUD1)
+            names, sizes, browsed, _ = s._parse_dsstore(BUD1)
         assert names == {"engine", "model"}
         assert browsed == {"engine"}        # model has only a date record
 
@@ -187,26 +187,26 @@ class TestParseDsstore:
         ents = [_entry("big", code=b"lg1S", value=12345),
                 _entry("big", code=b"moDD", value=999)]
         with patch("dsstore_tree.DSStore.open", return_value=_mock_ds(ents)):
-            names, sizes, browsed = s._parse_dsstore(BUD1)
+            names, sizes, browsed, _ = s._parse_dsstore(BUD1)
         assert sizes == {"big": 12345}
 
     def test_handles_parse_error(self):
         s = Scanner("http://x.com", quiet=True)
         with patch("dsstore_tree.DSStore.open", side_effect=Exception("corrupt")):
-            names, sizes, browsed = s._parse_dsstore(b"bad")
+            names, sizes, browsed, _ = s._parse_dsstore(b"bad")
         assert names == set() and sizes == {} and browsed == set()
 
     def test_filters_invalid_names(self):
         s = Scanner("http://x.com", quiet=True)
         with patch("dsstore_tree.DSStore.open", return_value=_mock_ds([_entry("/etc/passwd")])):
-            names, _, _ = s._parse_dsstore(BUD1)
+            names, _, _, _ = s._parse_dsstore(BUD1)
         assert names == set()
 
     @pytest.mark.parametrize("bad", ["", None])
     def test_empty_or_none_filename_skipped(self, bad):
         s = Scanner("http://x.com", quiet=True)
         with patch("dsstore_tree.DSStore.open", return_value=_mock_ds([_entry(bad)])):
-            names, _, _ = s._parse_dsstore(BUD1)
+            names, _, _, _ = s._parse_dsstore(BUD1)
         assert names == set()
 
     def test_temp_file_cleanup(self):
@@ -277,8 +277,17 @@ class TestProbe:
         assert s._probe("http://x.com/dir") == ("dir", 308)
 
     def test_other_redirect_is_unknown(self):
-        s = self._scanner_with_response(302, "http://x.com/login")
+        # a redirect that neither adds a trailing slash nor lands on a known
+        # error/login route (e.g. a homepage / canonical-host redirect) is unknown
+        s = self._scanner_with_response(302, "http://x.com/home")
         assert s._probe("http://x.com/dir") == ("unknown", 302)
+
+    @pytest.mark.parametrize("loc", ["http://x.com/oops/403", "http://x.com/login",
+                                     "http://x.com/signin", "http://x.com/error"])
+    def test_error_route_redirect_is_blocked(self, loc):
+        # a redirect to a front-controller error/login route is NOT a directory
+        s = self._scanner_with_response(302, loc)
+        assert s._probe("http://x.com/dir") == ("blocked", 302)
 
     def test_200_is_file(self):
         s = self._scanner_with_response(200)
