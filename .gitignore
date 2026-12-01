@@ -178,3 +178,6 @@ testing/
 .DS_Store
 
 .venv/
+
+# dsstore-tree download mirrors
+dsstore-tree_*/

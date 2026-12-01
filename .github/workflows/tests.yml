@@ -1,0 +1,52 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    # Pinned on purpose: ubuntu-latest is Ubuntu 26.04, for which setup-python
+    # has no Python 3.9 build. Move to a newer image when 3.9 is dropped.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -q
+
+  macos:
+    # Not run before this workflow was first pushed: allowed to fail until it
+    # has been seen green once, then drop continue-on-error.
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -q
+
+  wheel:
+    # the installed copy must carry every module, not just dsstore_tree.py
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install build
+          python -m build --wheel
+          python -m pip install dist/*.whl
+          cd /tmp && dsstore-tree --version && python -c "import dsstore_tree, dsstore_offensive, dsstore_bud1"

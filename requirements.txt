@@ -1,2 +1,1 @@
-requests>=2.32.4
-ds-store>=1.3.0
+requests[socks]>=2.32.4

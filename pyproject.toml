@@ -4,15 +4,47 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dsstore-tree"
-version = "1.2.0"
-description = "dsstore-tree is a tool to recursively discover files and directories on web servers by parsing exposed .DS_Store files (macOS metadata files)."
+version = "1.3.0"
+description = "Recursively discover files and directories on web servers from exposed .DS_Store files: names, directory evidence, put-back paths, sizes, dates, and salvage of damaged files."
 authors = [{name = "vflame6", email = "vflame6x@gmail.com"}]
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.9"
-dependencies = [
-    "requests>=2.32.4",
-    "ds-store>=1.3.0",
+keywords = ["ds_store", "dsstore", "pentest", "bug-bounty", "recon", "information-disclosure", "macos", "forensics"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
 ]
+dependencies = [
+    "requests[socks]>=2.32.4",
+]
+
+[project.optional-dependencies]
+alias = ["mac_alias>=2.2"]      # exact decoding of background-image Alias/Bookmark records
+dev = ["pytest", "ds-store", "mac_alias"]
+
+[project.urls]
+Homepage = "https://github.com/vflame6/dsstore-tree"
+Issues = "https://github.com/vflame6/dsstore-tree/issues"
 
 [project.scripts]
 dsstore-tree = "dsstore_tree:main"
+
+# The tool is three top-level modules. Without this list hatchling packages only
+# dsstore_tree.py, and an installed copy silently loses the record decoder.
+[tool.hatch.build.targets.wheel]
+only-include = ["dsstore_tree.py", "dsstore_offensive.py", "dsstore_bud1.py"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "dsstore_tree.py", "dsstore_offensive.py", "dsstore_bud1.py", "dsfixture.py",
+    "test_bud1.py", "test_extract.py", "test_scanner.py", "test_e2e.py",
+    "fixtures", "README.md", "LICENSE", "requirements.txt",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+python_files = ["test_*.py"]
